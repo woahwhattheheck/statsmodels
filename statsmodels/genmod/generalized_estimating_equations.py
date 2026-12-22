@@ -4466,32 +4466,19 @@ class NominalGEE(_MulticategoryGEE, GEE):
             parameters, one row per row of `exog`.
         """
 
-        expval = np.exp(lin_pred)
+        mprob, reference = _MultinomialLogit._probabilities(lin_pred, self.ncut)
+        exog = np.asarray(exog)
+        grouped = exog.reshape(*mprob.shape, exog.shape[1])
 
-        # Reshape so that each row contains all the indicators
-        # corresponding to one multinomial observation.
-        expval_m = np.reshape(expval, (len(expval) // self.ncut, self.ncut))
+        # The Jacobian row is P_j * (x_j - sum_k P_k x_k), with a zero
+        # reference row. Centering the rows on an anchor first avoids
+        # subtracting nearly equal numbers when one category dominates.
+        dominant = grouped[np.arange(len(grouped)), mprob.real.argmax(axis=1)]
+        centered = grouped - dominant[:, None, :]
+        mean = (mprob[:, :, None] * centered).sum(axis=1) - reference * dominant
+        dmat = mprob[:, :, None] * (centered - mean[:, None, :])
+        return dmat.reshape(exog.shape)
 
-        # The normalizing constant for the multinomial probabilities.
-        denom = 1 + expval_m.sum(1)
-        denom = np.kron(denom, np.ones(self.ncut, dtype=np.float64))
-
-        # The multinomial probabilities
-        mprob = expval / denom
-
-        # First term of the derivative: denom * expval' / denom^2 =
-        # expval' / denom.
-        dmat = mprob[:, None] * exog
-
-        # Second term of the derivative: -expval * denom' / denom^2, where
-        # denom' sums expval * exog over the rows of all categories of the
-        # same observation
-        ddenom = expval[:, None] * exog
-        ddenom = np.reshape(ddenom, (-1, self.ncut, ddenom.shape[1])).sum(1)
-        ddenom = np.repeat(ddenom, self.ncut, axis=0)
-        dmat -= mprob[:, None] * ddenom / denom[:, None]
-
-        return dmat
 
     def mean_deriv_exog(self, exog, params, offset_exposure=None):
         """
@@ -4541,33 +4528,9 @@ class NominalGEE(_MulticategoryGEE, GEE):
             )
 
         lpr = np.dot(exog, params)
-        expval = np.exp(lpr)
+        prob, reference = _MultinomialLogit._probabilities(lpr, self.ncut)
+        return prob * reference * np.ravel(params)
 
-        expval_m = np.reshape(expval, (len(expval) // self.ncut, self.ncut))
-
-        denom = 1 + expval_m.sum(1)
-        denom = np.kron(denom, np.ones(self.ncut, dtype=np.float64))
-
-        bmat0 = np.outer(np.ones(exog.shape[0]), params)
-
-        # Masking matrix
-        qmat = []
-        for j in range(self.ncut):
-            ee = np.zeros(self.ncut, dtype=np.float64)
-            ee[j] = 1
-            qmat.append(np.kron(ee, np.ones(len(params) // self.ncut)))
-        qmat = np.array(qmat)
-        qmat = np.kron(np.ones((exog.shape[0] // self.ncut, 1)), qmat)
-        bmat = bmat0 * qmat
-
-        dmat = expval[:, None] * bmat / denom[:, None]
-
-        expval_mb = np.kron(expval_m, np.ones((self.ncut, 1)))
-        expval_mb = np.kron(expval_mb, np.ones((1, self.ncut)))
-
-        dmat -= expval[:, None] * (bmat * expval_mb) / denom[:, None] ** 2
-
-        return dmat
 
     def _category_probs(self, params, exog):
         # The probabilities of all categories, the reference category last,
@@ -4863,14 +4826,28 @@ class _MultinomialLogit(Link):
             Probabilities, or expected values
         """
 
-        expval = np.exp(lpr)
+        probabilities, _ = self._probabilities(lpr, self.ncut)
+        return probabilities.ravel()
 
-        denom = 1 + np.reshape(expval, (len(expval) // self.ncut, self.ncut)).sum(1)
-        denom = np.kron(denom, np.ones(self.ncut, dtype=np.float64))
+    @staticmethod
+    def _probabilities(lpr, ncut):
+        # Shift all logits, including the implicit zero reference, together.
+        # Use the real part for the shift to preserve complex-step derivatives.
+        logits = np.asarray(lpr)
+        logits = logits.astype(np.result_type(logits.dtype, np.float64), copy=False)
+        logits = logits.reshape(-1, ncut)
+        shift = logits.real.max(axis=1, keepdims=True, initial=0)
+        # Preserve the legacy treatment of non-finite logits.
+        shift = np.where(np.isfinite(shift), shift, 0)
+        # A finite negative difference outside the dtype range may safely
+        # become -inf: its exponential is zero.
+        with np.errstate(over="ignore"):
+            relative = logits - shift
+        expval = np.exp(relative)
+        reference = np.exp(-shift)
+        denom = expval.sum(axis=1, keepdims=True) + reference
+        return expval / denom, reference / denom
 
-        prob = expval / denom
-
-        return prob
 
 
 class _Multinomial(families.Family):
