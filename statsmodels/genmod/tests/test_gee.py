@@ -5276,6 +5276,50 @@ def test_margeff_dummy_count_multicategory_offset(margeff_independence, model_cl
                 res.get_margeff(**kwargs)
 
 
+def test_nominal_fit_cache_large_finite_logits():
+    endog = np.tile(np.arange(3), 4)
+    exog = np.ones((len(endog), 1))
+    groups = np.repeat(np.arange(4), 3)
+    model = gee.NominalGEE(endog, exog, groups)
+    params = np.array([800.0, 799.0])
+    p = stats.logistic.cdf(1)
+    q = stats.logistic.cdf(-1)
+    jacobian = p * q * np.array([[1.0, -1.0], [-1.0, 1.0]])
+
+    with np.errstate(over="raise", invalid="raise"):
+        model.update_cached_means(params)
+        for design, (mean, logits) in zip(
+            model.exog_li, model.cached_means, strict=True
+        ):
+            nrows = len(mean) // 2
+            assert_allclose(mean.reshape(-1, 2), np.tile([p, q], (nrows, 1)))
+            gradient = model.mean_deriv(design, logits)
+            assert_allclose(gradient, np.tile(jacobian, (nrows, 1)))
+
+        # Subtracting these finite logits is outside the float64 range.
+        # The smaller category has zero probability at machine precision.
+        extremes = model.family.link.inverse([-1e308, 1e308])
+        assert_equal(extremes, [0.0, 1.0])
+
+
+def test_nominal_binary_margins_with_explicit_family_at_large_logits():
+    endog = np.tile(np.arange(2), 4)
+    exog = np.ones((len(endog), 1))
+    groups = np.repeat(np.arange(4), 2)
+    model = gee.NominalGEE(endog, exog, groups, family=families.Binomial())
+
+    new_exog = np.array([[1.0], [0.05], [-0.05], [-1.0]])
+    params = np.array([800.0])
+    logits = new_exog @ params
+    # Compute the complementary probability separately; at +40, explicitly
+    # subtracting a rounded probability from one would lose a nonzero derivative.
+    want = 800 * stats.logistic.cdf(logits) * stats.logistic.cdf(-logits)
+    with np.errstate(over="raise", invalid="raise"):
+        got = model.mean_deriv_exog(new_exog, params)
+    assert_allclose(got[:, 0], want, rtol=1e-12, atol=0)
+
+
+
 def _nominal_margeff_data(n_per_group=1):
     # A response with three categories. Regressors: constant, two
     # continuous, a dummy and a count variable.
